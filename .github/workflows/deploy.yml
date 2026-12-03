@@ -1,0 +1,101 @@
+﻿name: Deploy OpenWinCache Site
+
+on:
+  push:
+    branches: [ main ]
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout site source from openwincache/openwincache
+        uses: actions/checkout@v4
+        with:
+          repository: openwincache/openwincache
+          ref: main
+          sparse-checkout: site
+          sparse-checkout-cone-mode: false
+          path: src
+
+      - name: Prepare static site with latest release metadata
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          New-Item -ItemType Directory -Force _dist | Out-Null
+          Copy-Item -Path src/site/* -Destination _dist -Recurse -Force
+
+          $today = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd")
+          $sitemapPath = "_dist/sitemap.xml"
+          if (Test-Path $sitemapPath) {
+            $sm = Get-Content -Raw $sitemapPath
+            $sm = [regex]::Replace($sm, '<lastmod>[^<]*</lastmod>', "<lastmod>$today</lastmod>")
+            Set-Content -Path $sitemapPath -Value $sm -Encoding utf8 -NoNewline
+          }
+
+          try {
+            $headers = @{
+              "Accept" = "application/vnd.github+json"
+              "User-Agent" = "openwincache-pages-builder"
+              "Authorization" = "Bearer $env:GH_TOKEN"
+            }
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/openwincache/openwincache/releases/latest" -Headers $headers
+            if ($rel -and $rel.tag_name) {
+              $tag = [string]$rel.tag_name
+              $ver = $tag.TrimStart('v', 'V')
+              $exe = $rel.assets | Where-Object { $_.name -match 'setup\.exe$' } | Select-Object -First 1
+              if (-not $exe) { $exe = $rel.assets | Where-Object { $_.name -match '\.exe$' } | Select-Object -First 1 }
+
+              $indexPath = "_dist/index.html"
+              $html = Get-Content -Raw $indexPath
+
+              $html = [regex]::Replace($html, '"softwareVersion":\s*"[^"]*"', "`"softwareVersion`": `"$ver`"")
+
+              if ($exe -and $exe.browser_download_url) {
+                $dlUrl = [string]$exe.browser_download_url
+                $html = [regex]::Replace($html, '"downloadUrl":\s*"[^"]*"', "`"downloadUrl`": `"$dlUrl`"")
+                $html = $html.Replace('href="https://github.com/openwincache/openwincache/releases/latest"', "href=`"$dlUrl`"")
+                $sizeMb = [math]::Round(($exe.size / 1MB), 1).ToString("0.0", [System.Globalization.CultureInfo]::InvariantCulture)
+                $metaText = "Latest $tag · $sizeMb MB · Windows 10 &amp; 11 (64-bit) · Free &amp; open source (GPLv3)"
+              } else {
+                $metaText = "Latest $tag · Windows 10 &amp; 11 (64-bit) · Free &amp; open source (GPLv3)"
+              }
+
+              $html = [regex]::Replace($html, '<span id="release-meta">[^<]*</span>', "<span id=`"release-meta`">$metaText</span>")
+              Set-Content -Path $indexPath -Value $html -Encoding utf8 -NoNewline
+              Write-Host "Baked release $tag into _dist/index.html"
+            }
+          } catch {
+            Write-Warning "Could not fetch latest release; keeping fallback metadata: $_"
+          }
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ./_dist
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
